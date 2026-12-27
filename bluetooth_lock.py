@@ -57,17 +57,26 @@ def mac_lock_screen() -> bool:
     return True
 
 
-def lock_pc(command_override: Optional[str]) -> None:
-    if not command_override and platform.system().lower() == "darwin" and mac_lock_screen():
-        return
+def lock_pc(command_override: Optional[str]) -> bool:
+    """Lock the session. Returns False if the lock is known to have failed."""
+    system = platform.system().lower()
+    if not command_override and system == "darwin" and mac_lock_screen():
+        return True
     command = command_override or default_lock_command()
     if not command:
         print("No lock command configured for this OS.", file=sys.stderr)
-        return
+        return False
     try:
-        subprocess.run(command, shell=True, check=False)
+        result = subprocess.run(command, shell=True, check=False)
     except Exception as exc:  # pragma: no cover
         print(f"Failed to run lock command: {exc}", file=sys.stderr)
+        return False
+    if not command_override and system == "windows":
+        return True  # rundll32's exit code says nothing about LockWorkStation
+    if result.returncode != 0:
+        print(f"Lock command failed with exit code {result.returncode}: {command}", file=sys.stderr)
+        return False
+    return True
 
 
 def debug_notice(reason: str) -> None:
@@ -113,11 +122,11 @@ def debug_notice(reason: str) -> None:
             pass
 
 
-def maybe_lock(config: AppConfig, reason: str) -> None:
+def maybe_lock(config: AppConfig, reason: str) -> bool:
     if config.lock.debug:
         debug_notice(reason)
-        return
-    lock_pc(config.lock.command)
+        return True
+    return lock_pc(config.lock.command)
 
 
 async def monitor(config: AppConfig, status: Optional[MonitorStatus] = None) -> None:
@@ -129,6 +138,7 @@ async def monitor(config: AppConfig, status: Optional[MonitorStatus] = None) -> 
     last_name: Optional[str] = None
     last_reconnect_attempt: Optional[float] = None
     reconnect_cooldown_s = 30.0
+    reconnect_task: Optional[asyncio.Task] = None
     device_event = asyncio.Event()
 
     def on_detect(device, advertisement_data) -> None:
@@ -190,11 +200,16 @@ async def monitor(config: AppConfig, status: Optional[MonitorStatus] = None) -> 
                 # bluetoothctl can take seconds; keep it off the event loop so the
                 # scanner callback keeps receiving advertisements.
                 connected = await asyncio.to_thread(bluetooth_connected, config.device.address)
-                if connected is False and (
+                reconnecting = reconnect_task is not None and not reconnect_task.done()
+                if connected is False and not reconnecting and (
                     last_reconnect_attempt is None or now - last_reconnect_attempt >= reconnect_cooldown_s
                 ):
                     last_reconnect_attempt = now
-                    await asyncio.to_thread(bluetooth_connect, config.device.address)
+                    # In the background: connecting to a device that just left takes
+                    # many seconds and must not hold up the lock decision.
+                    reconnect_task = asyncio.create_task(
+                        asyncio.to_thread(bluetooth_connect, config.device.address)
+                    )
                 if connected is True:
                     last_seen = now
             link_rssi = None
@@ -213,8 +228,14 @@ async def monitor(config: AppConfig, status: Optional[MonitorStatus] = None) -> 
                 status.address = last_addr
                 status.link_rssi = link_rssi
             if reason:
-                await asyncio.to_thread(maybe_lock, config, describe(reason, connected, link_rssi))
+                locked = await asyncio.to_thread(
+                    maybe_lock, config, describe(reason, connected, link_rssi)
+                )
+                if not locked:
+                    policy.lock_failed()
     finally:
+        if reconnect_task is not None:
+            reconnect_task.cancel()
         await scanner_instance.stop()
 
 

@@ -43,8 +43,22 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Building version $version"
 
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run tests
+        run: |
+          pip install -r requirements.txt pytest
+          python -m pytest
+
   linux:
-    needs: version
+    needs: [version, test]
     # Binaries link against this runner's glibc: they run on Ubuntu 24.04 and newer.
     runs-on: ubuntu-24.04
     env:
@@ -84,7 +98,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    needs: version
+    needs: [version, test]
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -120,7 +134,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: version
+    needs: [version, test]
     # Apple Silicon (arm64) build.
     runs-on: macos-latest
     env:

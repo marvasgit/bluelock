@@ -6,7 +6,8 @@
 # Example: address = "AA:BB:CC:DD:EE:FF"
 address = "AA:BB:CC:DD:EE:FF"
 
-# Alternative: device name pattern (partial match, case-insensitive)
+# Alternative: device name pattern (partial match, case-insensitive).
+# Ignored when address is set, except on macOS, which hides addresses.
 # Example: name = "Pixel" matches "Pixel 7", "Pixel Buds", etc.
 # name = "your-device-name"
 
