@@ -43,8 +43,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Building version $version"
 
+  test:
+    uses: ./.github/workflows/test.yml
+
   linux:
-    needs: version
+    needs: [version, test]
     # Binaries link against this runner's glibc: they run on Ubuntu 24.04 and newer.
     runs-on: ubuntu-24.04
     env:
@@ -84,7 +87,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    needs: version
+    needs: [version, test]
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -120,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    needs: version
+    needs: [version, test]
     # Apple Silicon (arm64) build.
     runs-on: macos-latest
     env:

@@ -1,9 +1,14 @@
 import asyncio
 import json
+import math
+import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +19,15 @@ try:
 except ModuleNotFoundError:
     import tomli as tomllib
 
+from bluelock.validation import SettingsReader, unknown_settings
+
 BT_ADDR_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+
+# Address shipped in the example config; it means "not configured".
+PLACEHOLDER_ADDRESS = "AA:BB:CC:DD:EE:FF"
+
+BLUETOOTHCTL_INFO_TIMEOUT_S = 5
+BLUETOOTHCTL_CONNECT_TIMEOUT_S = 20
 
 
 def normalize_bt_address(value: Optional[str]) -> Optional[str]:
@@ -38,12 +51,16 @@ def bluetooth_connected(address: Optional[str]) -> Optional[bool]:
     addr = normalize_bt_address(address)
     if not addr or platform.system().lower() != "linux":
         return None
-    result = subprocess.run(
-        ["bluetoothctl", "info", addr],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["bluetoothctl", "info", addr],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=BLUETOOTHCTL_INFO_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
     if result.returncode != 0:
         return None
     for line in result.stdout.splitlines():
@@ -99,12 +116,16 @@ def bluetooth_connect(address: Optional[str]) -> bool:
     addr = normalize_bt_address(address)
     if not addr or platform.system().lower() != "linux":
         return False
-    result = subprocess.run(
-        ["bluetoothctl", "connect", addr],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["bluetoothctl", "connect", addr],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=BLUETOOTHCTL_CONNECT_TIMEOUT_S,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
     return result.returncode == 0
 
 
@@ -236,8 +257,7 @@ def bind_device(path: Path, device: KnownDevice) -> None:
     Empty strings disable a field, so a stale value from the previous device
     can't keep matching.
     """
-    set_config_value(path, "device", "address", device.address or "")
-    set_config_value(path, "device", "name", device.name or "")
+    set_config_values(path, "device", {"address": device.address or "", "name": device.name or ""})
 
 
 def is_bound(device: KnownDevice, address: Optional[str], name: Optional[str]) -> bool:
@@ -256,19 +276,20 @@ def matches_device(
     target_addr: Optional[str],
     target_name: Optional[str],
 ) -> bool:
-    if target_addr and address:
-        # Compare normalized MACs so "aa-bb-.." in the config matches "AA:BB:.." from BlueZ;
-        # fall back to a plain comparison for non-MAC identifiers (macOS UUIDs).
-        norm_target = normalize_bt_address(target_addr)
+    """Whether a scanned device is the configured one.
+
+    When both addresses are MACs the address alone decides: names are not unique,
+    so someone else's "iPhone" must not count as yours. The name is used when no
+    address is configured or the OS hides MACs (macOS reports UUIDs instead).
+    """
+    norm_target = normalize_bt_address(target_addr)
+    if target_addr and address and norm_target != PLACEHOLDER_ADDRESS:
         norm_addr = normalize_bt_address(address)
         if norm_target and norm_addr:
-            if norm_target == norm_addr:
-                return True
-        elif address.lower() == target_addr.lower():
+            return norm_target == norm_addr
+        if address.lower() == target_addr.lower():
             return True
-    if target_name and name and target_name.lower() in name.lower():
-        return True
-    return False
+    return bool(target_name and name and target_name.lower() in name.lower())
 
 
 STARTER_CONFIG = """\
@@ -300,7 +321,6 @@ def write_starter_config(path: Path) -> bool:
 def default_config_path() -> Path:
     system = platform.system().lower()
     if system == "windows":
-        import os
         appdata = os.environ.get("APPDATA")
         if appdata:
             return Path(appdata) / "bluelock" / "config.toml"
@@ -314,21 +334,21 @@ def _toml_literal(value: bool | int | float | str) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        # JSON string escapes (\" \\ \n \uXXXX ...) are valid TOML basic-string escapes.
-        return json.dumps(value)
+        # JSON string escapes (\" \\ \n \uXXXX ...) are valid TOML basic-string escapes,
+        # except surrogate pairs: TOML wants \UXXXXXXXX for emoji and the like.
+        escaped = (f"\\U{ord(c):08X}" if ord(c) > 0xFFFF else json.dumps(c)[1:-1] for c in value)
+        return f'"{"".join(escaped)}"'
+    if not math.isfinite(value):
+        raise ValueError(f"Not a finite number: {value}")
     return repr(value)
 
 
-def set_config_value(path: Path, section: str, key: str, value: bool | int | float | str) -> None:
-    """Set ``[section].key`` in a TOML file, leaving comments and layout untouched.
+ConfigValue = bool | int | float | str
 
-    Rewriting via a TOML serializer would drop every comment in the user's config.
-    """
-    lines: list[str] = []
-    if path.exists():
-        # newline="" keeps CRLF files as CRLF instead of normalizing them.
-        with path.open(newline="") as f:
-            lines = f.read().splitlines(keepends=True)
+
+def _with_value(text: str, section: str, key: str, value: ConfigValue) -> str:
+    """Return TOML ``text`` with ``[section].key`` set, comments and layout untouched."""
+    lines = text.splitlines(keepends=True)
     new_value = _toml_literal(value)
     key_re = re.compile(rf"^(\s*{re.escape(key)}\s*=\s*)[^#\r\n]*?(\s*#[^\r\n]*)?(\r?\n)?$")
     in_section = False
@@ -362,11 +382,45 @@ def set_config_value(path: Path, section: str, key: str, value: bool | int | flo
             if lines and not lines[-1].endswith("\n"):
                 lines[-1] += "\n"
             lines += (["\n"] if lines else []) + [f"[{section}]\n", new_line]
-    text = "".join(lines)
-    if tomllib.loads(text).get(section, {}).get(key) != value:
-        raise ValueError(f"Could not set {section}.{key} in {path}")
-    with path.open("w", newline="") as f:
-        f.write(text)
+    return "".join(lines)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` in one step, so a crash can't leave a half-written config."""
+    target = path.resolve()  # keep a symlinked config a symlink
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        # newline="" keeps CRLF files as CRLF instead of normalizing them.
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write(text)
+        if target.exists():
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def set_config_values(path: Path, section: str, values: dict[str, ConfigValue]) -> None:
+    """Set several keys of ``[section]`` in a TOML file: either all of them or none.
+
+    Rewriting via a TOML serializer would drop every comment in the user's config.
+    """
+    text = ""
+    if path.exists():
+        with path.open(newline="") as f:
+            text = f.read()
+    for key, value in values.items():
+        text = _with_value(text, section, key, value)
+    written = tomllib.loads(text).get(section, {})
+    for key, value in values.items():
+        if written.get(key) != value:
+            raise ValueError(f"Could not set {section}.{key} in {path}")
+    _write_atomic(path, text)
+
+
+def set_config_value(path: Path, section: str, key: str, value: ConfigValue) -> None:
+    set_config_values(path, section, {key: value})
 
 
 @dataclass
@@ -425,6 +479,10 @@ class MonitorStatus:
 # The link signal must climb this far above the threshold to re-arm after a lock.
 LINK_REARM_MARGIN_DB = 3
 
+# Tries per "away" episode when the lock command fails. Bounded, because a custom
+# command may lock fine yet exit non-zero, and must not re-lock the user forever.
+MAX_LOCK_ATTEMPTS = 3
+
 
 class LockPolicy:
     """Decides when the daemon should lock.
@@ -433,6 +491,7 @@ class LockPolicy:
     until the device is seen again within ``distance_m`` (the hysteresis band
     between ``distance_m`` and ``distance_m + hysteresis_m`` neither locks nor
     re-arms). ``lock_cooldown_s`` still applies as a minimum gap between locks.
+    If the lock command fails, call ``lock_failed()`` to retry after the cooldown.
     """
 
     def __init__(self, lock: LockConfig) -> None:
@@ -441,6 +500,17 @@ class LockPolicy:
         self.armed = True
         self.last_lock_time: Optional[float] = None
         self.locked_while_missing = False
+        self.failed_attempts = 0
+
+    def lock_failed(self) -> None:
+        """Report that the lock just requested did not happen."""
+        self.failed_attempts += 1
+        if self.failed_attempts < MAX_LOCK_ATTEMPTS:
+            self.armed = True
+
+    def _device_returned(self) -> None:
+        self.armed = True
+        self.failed_attempts = 0
 
     def _cooldown_ok(self, now: float) -> bool:
         return self.last_lock_time is None or now - self.last_lock_time >= self.cfg.lock_cooldown_s
@@ -479,7 +549,7 @@ class LockPolicy:
             # Back after a missing-lock. With no distance or signal reading to say
             # it's still far, being present again is the only "came back" signal.
             if median_distance is None and link_rssi is None:
-                self.armed = True
+                self._device_returned()
         if median_distance is None:
             return self._evaluate_link(now, link_rssi)
         if median_distance > self.cfg.distance_m + self.cfg.hysteresis_m:
@@ -489,7 +559,7 @@ class LockPolicy:
             return None
         self.breach_count = 0
         if median_distance <= self.cfg.distance_m:
-            self.armed = True
+            self._device_returned()
         return None
 
     def _evaluate_link(self, now: float, link_rssi: Optional[int]) -> Optional[str]:
@@ -503,44 +573,48 @@ class LockPolicy:
             return None
         self.breach_count = 0
         if link_rssi >= threshold + LINK_REARM_MARGIN_DB:
-            self.armed = True
+            self._device_returned()
         return None
 
 
 def load_config(path: Path) -> AppConfig:
+    """Load and check the config. Raises ValueError listing every invalid setting."""
     data = tomllib.loads(path.read_text())
+    unknown = unknown_settings(data)
+    if unknown:
+        print(f"Ignoring unknown settings in {path}: {', '.join(unknown)}", file=sys.stderr)
 
-    device = data.get("device", {})
-    lock = data.get("lock", {})
-    bluetooth = data.get("bluetooth", {})
-
-    return AppConfig(
+    read = SettingsReader(data)
+    # `link_rssi_threshold = false` turns link-signal locking off.
+    link_disabled = read.raw("lock", "link_rssi_threshold") is False
+    config = AppConfig(
         device=DeviceConfig(
-            address=device.get("address"),
-            name=device.get("name"),
+            address=read.text("device", "address"),
+            name=read.text("device", "name"),
         ),
         lock=LockConfig(
-            distance_m=float(lock.get("distance_m", 3.0)),
-            hysteresis_m=float(lock.get("hysteresis_m", 0.8)),
-            check_interval_s=float(lock.get("check_interval_s", 2.0)),
-            missing_timeout_s=float(lock.get("missing_timeout_s", 8.0)),
-            samples=int(lock.get("samples", 5)),
-            breach_samples=int(lock.get("breach_samples", 3)),
-            lock_cooldown_s=float(lock.get("lock_cooldown_s", 20.0)),
-            command=lock.get("command"),
-            rssi_fallback=lock.get("rssi_fallback"),
-            debug=bool(lock.get("debug", False)),
-            # `link_rssi_threshold = false` turns link-signal locking off.
+            distance_m=read.number("lock", "distance_m", 3.0, minimum=0),
+            hysteresis_m=read.number("lock", "hysteresis_m", 0.8, minimum=0),
+            check_interval_s=read.number("lock", "check_interval_s", 2.0, above=0),
+            missing_timeout_s=read.number("lock", "missing_timeout_s", 8.0, above=0),
+            samples=read.integer("lock", "samples", 5, minimum=1),
+            breach_samples=read.integer("lock", "breach_samples", 3, minimum=0),
+            lock_cooldown_s=read.number("lock", "lock_cooldown_s", 20.0, minimum=0),
+            command=read.text("lock", "command"),
+            rssi_fallback=read.integer("lock", "rssi_fallback", None),
+            debug=read.boolean("lock", "debug", False),
             link_rssi_threshold=(
-                None if (raw_link := lock.get("link_rssi_threshold", -10)) is False else int(raw_link)
+                None if link_disabled else read.integer("lock", "link_rssi_threshold", -10)
             ),
         ),
         bluetooth=BluetoothConfig(
-            adapter=bluetooth.get("adapter"),
-            tx_power=int(bluetooth.get("tx_power", -59)),
-            path_loss_exponent=float(bluetooth.get("path_loss_exponent", 2.2)),
+            adapter=read.text("bluetooth", "adapter"),
+            tx_power=read.integer("bluetooth", "tx_power", -59),
+            path_loss_exponent=read.number("bluetooth", "path_loss_exponent", 2.2, above=0),
         ),
     )
+    read.raise_if_invalid()
+    return config
 
 
 async def calibrate_distance(
