@@ -149,7 +149,8 @@ def restart_daemon(proc_holder: dict) -> None:
 def start_embedded_daemon() -> Optional[threading.Thread]:
     try:
         config = bluetooth_lock.load_config(CONFIG_PATH)
-    except Exception:
+    except Exception as exc:
+        print(f"Could not start the daemon: {exc}", file=sys.stderr)
         return None
     if not config.device.address and not config.device.name:
         return None

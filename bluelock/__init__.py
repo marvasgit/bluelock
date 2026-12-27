@@ -1,11 +1,13 @@
 import asyncio
 import json
+import math
 import os
 import platform
 import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -16,6 +18,8 @@ try:
     import tomllib
 except ModuleNotFoundError:
     import tomli as tomllib
+
+from bluelock.validation import SettingsReader, unknown_settings
 
 BT_ADDR_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 
@@ -334,6 +338,8 @@ def _toml_literal(value: bool | int | float | str) -> str:
         # except surrogate pairs: TOML wants \UXXXXXXXX for emoji and the like.
         escaped = (f"\\U{ord(c):08X}" if ord(c) > 0xFFFF else json.dumps(c)[1:-1] for c in value)
         return f'"{"".join(escaped)}"'
+    if not math.isfinite(value):
+        raise ValueError(f"Not a finite number: {value}")
     return repr(value)
 
 
@@ -572,39 +578,43 @@ class LockPolicy:
 
 
 def load_config(path: Path) -> AppConfig:
+    """Load and check the config. Raises ValueError listing every invalid setting."""
     data = tomllib.loads(path.read_text())
+    unknown = unknown_settings(data)
+    if unknown:
+        print(f"Ignoring unknown settings in {path}: {', '.join(unknown)}", file=sys.stderr)
 
-    device = data.get("device", {})
-    lock = data.get("lock", {})
-    bluetooth = data.get("bluetooth", {})
-
-    return AppConfig(
+    read = SettingsReader(data)
+    # `link_rssi_threshold = false` turns link-signal locking off.
+    link_disabled = read.raw("lock", "link_rssi_threshold") is False
+    config = AppConfig(
         device=DeviceConfig(
-            address=device.get("address"),
-            name=device.get("name"),
+            address=read.text("device", "address"),
+            name=read.text("device", "name"),
         ),
         lock=LockConfig(
-            distance_m=float(lock.get("distance_m", 3.0)),
-            hysteresis_m=float(lock.get("hysteresis_m", 0.8)),
-            check_interval_s=float(lock.get("check_interval_s", 2.0)),
-            missing_timeout_s=float(lock.get("missing_timeout_s", 8.0)),
-            samples=int(lock.get("samples", 5)),
-            breach_samples=int(lock.get("breach_samples", 3)),
-            lock_cooldown_s=float(lock.get("lock_cooldown_s", 20.0)),
-            command=lock.get("command"),
-            rssi_fallback=lock.get("rssi_fallback"),
-            debug=bool(lock.get("debug", False)),
-            # `link_rssi_threshold = false` turns link-signal locking off.
+            distance_m=read.number("lock", "distance_m", 3.0, minimum=0),
+            hysteresis_m=read.number("lock", "hysteresis_m", 0.8, minimum=0),
+            check_interval_s=read.number("lock", "check_interval_s", 2.0, above=0),
+            missing_timeout_s=read.number("lock", "missing_timeout_s", 8.0, above=0),
+            samples=read.integer("lock", "samples", 5, minimum=1),
+            breach_samples=read.integer("lock", "breach_samples", 3, minimum=0),
+            lock_cooldown_s=read.number("lock", "lock_cooldown_s", 20.0, minimum=0),
+            command=read.text("lock", "command"),
+            rssi_fallback=read.integer("lock", "rssi_fallback", None),
+            debug=read.boolean("lock", "debug", False),
             link_rssi_threshold=(
-                None if (raw_link := lock.get("link_rssi_threshold", -10)) is False else int(raw_link)
+                None if link_disabled else read.integer("lock", "link_rssi_threshold", -10)
             ),
         ),
         bluetooth=BluetoothConfig(
-            adapter=bluetooth.get("adapter"),
-            tx_power=int(bluetooth.get("tx_power", -59)),
-            path_loss_exponent=float(bluetooth.get("path_loss_exponent", 2.2)),
+            adapter=read.text("bluetooth", "adapter"),
+            tx_power=read.integer("bluetooth", "tx_power", -59),
+            path_loss_exponent=read.number("bluetooth", "path_loss_exponent", 2.2, above=0),
         ),
     )
+    read.raise_if_invalid()
+    return config
 
 
 async def calibrate_distance(

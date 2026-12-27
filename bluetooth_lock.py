@@ -261,7 +261,11 @@ def main() -> int:
     if write_starter_config(config_path):
         print(f"Created starter config: {config_path}")
 
-    config = load_config(config_path)
+    try:
+        config = load_config(config_path)
+    except (OSError, ValueError) as exc:
+        print(f"Could not load {config_path}: {exc}", file=sys.stderr)
+        return 1
     if args.debug:
         config.lock.debug = True
     if not config.device.address and not config.device.name:
